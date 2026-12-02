@@ -87,6 +87,77 @@
 
   const video = $('#video');
 
+  // ---------- 常驻倍速：0.5 / 1 / 2 / 3（长按加速结束后回到这里选的倍速）----------
+  const RATE_KEY = 'vb_rate' + MODE_SUFFIX;
+  const RATE_VALUES = [0.5, 1, 2, 3];
+  let baseRate = 1;
+  try {
+    const saved = parseFloat(localStorage.getItem(RATE_KEY));
+    if (RATE_VALUES.indexOf(saved) >= 0) baseRate = saved;
+  } catch (e) {}
+  const rateBtn = document.getElementById('rateBtn');
+  const rateMenu = document.getElementById('rateMenu');
+  function applyBaseRate() {
+    try { video.playbackRate = baseRate; } catch (e) {}
+    if (rateBtn) rateBtn.textContent = baseRate + '×';
+    if (rateMenu) {
+      rateMenu.querySelectorAll('button').forEach((b) => {
+        b.classList.toggle('on', parseFloat(b.dataset.rate) === baseRate);
+      });
+    }
+  }
+  function setBaseRate(v) {
+    if (RATE_VALUES.indexOf(v) < 0) return;
+    baseRate = v;
+    try { localStorage.setItem(RATE_KEY, String(v)); } catch (e) {}
+    applyBaseRate();
+  }
+  // 倍速按钮默认隐藏：点一下画面才出现，一段时间无操作自动收起
+  let rateHideTimer = null;
+  function hideRateUi() {
+    if (rateHideTimer) { clearTimeout(rateHideTimer); rateHideTimer = null; }
+    if (rateMenu) rateMenu.hidden = true;
+    if (rateBtn) rateBtn.classList.remove('show');
+  }
+  function showRateUi() {
+    if (!rateBtn) return;
+    rateBtn.classList.add('show');
+    if (rateHideTimer) clearTimeout(rateHideTimer);
+    rateHideTimer = setTimeout(hideRateUi, 4000);
+  }
+  // 轻点画面时同时唤醒原生控制条（进度条），与倍速按钮一起出现
+  function wakeControls() {
+    try {
+      video.controls = false;
+      void video.offsetWidth;
+      video.controls = true;
+    } catch (e) {}
+  }
+  if (rateBtn && rateMenu) {
+    rateBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      rateMenu.hidden = !rateMenu.hidden;
+      if (!rateMenu.hidden) showRateUi();
+      else hideRateUi();
+    });
+    rateMenu.querySelectorAll('button').forEach((b) => {
+      b.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setBaseRate(parseFloat(b.dataset.rate));
+        hideRateUi();
+      });
+    });
+    document.addEventListener('click', (e) => {
+      if (!rateBtn.classList.contains('show')) return;
+      if (rateMenu.contains(e.target) || rateBtn.contains(e.target)) return;
+      if (e.target && e.target.closest && e.target.closest('.player-wrap')) return;
+      hideRateUi();
+    });
+    applyBaseRate();
+  }
+
   // ---------- 页面内全屏（兼容系统控制条的全屏按钮）+ 亮度/音量手势 ----------
   const playerWrap = document.querySelector('.player-wrap');
   const fsBtn = document.getElementById('fsBtn');
@@ -171,8 +242,23 @@
       clearSpeedTimer();
       if (!speeding) return;
       speeding = false;
-      try { video.playbackRate = 1; } catch (e) {}
+      applyBaseRate();
     }
+    // 原生控件切换倍速后同步按钮与记忆值，长按加速期间忽略
+    video.addEventListener('ratechange', () => {
+      if (speeding) return;
+      const r = video.playbackRate;
+      if (RATE_VALUES.indexOf(r) < 0) return;
+      if (r === baseRate) return;
+      baseRate = r;
+      try { localStorage.setItem(RATE_KEY, String(r)); } catch (e) {}
+      if (rateBtn) rateBtn.textContent = r + '×';
+      if (rateMenu) {
+        rateMenu.querySelectorAll('button').forEach((b) => {
+          b.classList.toggle('on', parseFloat(b.dataset.rate) === r);
+        });
+      }
+    });
 
     video.addEventListener('contextmenu', (e) => { e.preventDefault(); });
     video.addEventListener('touchstart', (e) => {
@@ -233,16 +319,26 @@
       }
     }, { passive: false });
 
-    const end = () => {
+    const end = (allowTap) => {
       const wasSpeed = g && g.mode === 'speed';
+      const isTap = allowTap && g && !g.mode && !wasSpeed;
       stopSpeed();
       if (!g) return;
       g = null;
+      // 轻点画面（非滑动、非长按加速）：倍速按钮与原生进度条同时出现
+      if (isTap) { showRateUi(); wakeControls(); }
       if (hideTimer) clearTimeout(hideTimer);
       hideTimer = setTimeout(() => { tip.style.display = 'none'; hud.style.display = 'none'; }, wasSpeed ? 200 : 700);
     };
-    video.addEventListener('touchend', end);
-    video.addEventListener('touchcancel', end);
+    video.addEventListener('touchend', () => end(true));
+    video.addEventListener('touchcancel', () => end(false));
+    // 桌面端鼠标点击画面：同样唤出倍速按钮与原生进度条
+    video.addEventListener('pointerup', (e) => {
+      if (e.pointerType !== 'mouse' || e.button !== 0) return;
+      showRateUi();
+      wakeControls();
+    });
+
   })();
   let hls = null;
   let resumePending = 0;   // 需要恢复的目标秒数
@@ -715,7 +811,7 @@
 
   function loadVideo(url, type, seek) {
     destroyHls();
-    try { video.playbackRate = 1; } catch (e) {}
+    applyBaseRate();
     resumePending = seek > 0 ? seek : 0;
     resumeTries = 0;
     const streamUrl = '/api/stream?u=' + encodeURIComponent(url);
