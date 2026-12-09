@@ -120,21 +120,22 @@ const CF_HOSTS = Array.from(new Set(
 ));
 // 内置兜底池；远程 abc.json 的 cfIpPool 可覆盖（远程失败沿用内置）
 const BUILTIN_CF_IP_POOL = [
-  '104.16.160.1', '104.16.192.1', '104.16.224.1',
-  '188.114.98.1', '188.114.99.1',
-  '198.41.128.1', '198.41.192.1',
-  '173.245.48.1', '173.245.49.1',
-  '104.21.30.178', '104.21.86.107', '104.21.2.72',
-  '104.16.32.1', '104.16.64.1', '104.16.96.1', '104.16.128.1',
-  '104.17.0.1', '104.18.0.1', '104.19.0.1', '104.20.0.1',
-  '104.21.0.1', '104.22.0.1', '104.23.0.1',
-  '104.24.0.1', '104.25.0.1', '104.26.0.1', '104.27.0.1',
-  '162.158.0.1', '162.159.0.1', '162.159.128.1',
-  '188.114.96.1', '188.114.97.1',
-  '104.16.0.1',
+  '188.114.96.1', '104.17.0.1', '188.114.97.1', '188.114.99.1',
+  '104.16.96.1', '190.93.244.1', '104.16.128.1', '162.159.128.1',
+  '190.93.245.1', '104.16.224.1', '104.18.0.1', '104.16.64.1',
+  '104.16.0.1', '104.26.10.1', '104.16.160.1', '104.20.0.1',
+  '104.21.48.1', '104.16.192.1', '190.93.247.1', '104.25.0.1',
+  '104.16.32.1', '162.159.193.1', '104.21.80.1', '141.101.121.1',
+  '104.24.0.1', '104.21.2.72', '104.21.30.178', '162.159.192.1',
+  '104.19.0.1', '104.21.0.1', '104.21.112.1',
 ];
 let CF_IP_POOL = _cfg.cfIpPool.length ? _cfg.cfIpPool : BUILTIN_CF_IP_POOL;
-const CF_IP_TTL = 10 * 60 * 1000;          // IP 优选结果缓存 10 分钟
+// 晚高峰(北京时间 18:00-02:00)网络拥堵变化快，缩短缓存并切换更主动
+function isPeakHour() {
+  const h = new Date().getHours();
+  return (h >= 18 || h < 2);
+}
+function cfIpTtl() { return isPeakHour() ? 3 * 60 * 1000 : 10 * 60 * 1000; }
 const CF_IP_PROBE_TIMEOUT = 1500;
 let _cfBestIp = null;
 let _cfBestIpAt = 0;
@@ -157,9 +158,40 @@ function tcpProbe(ip, port, timeout) {
   });
 }
 
+// 用 HTTPS 直连某 IP（SNI 保持域名）测真实 TTFB；失败返回 Infinity
+function httpsTtfbProbe(host, ip, path, timeout) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return; done = true;
+      resolve(ok ? Date.now() - start : Infinity);
+    };
+    try {
+      const req = https.request({
+        host: ip,
+        servername: host,          // SNI 用域名，证书校验走域名
+        path: path,
+        method: 'GET',
+        port: 443,
+        headers: { 'User-Agent': UA, 'Accept': '*/*' },
+        timeout: timeout,
+      }, (res) => {
+        res.once('data', () => finish(true));
+        res.once('end', () => finish(true));
+        res.on('error', () => finish(false));
+        res.resume();
+      });
+      req.on('timeout', () => { req.destroy(); finish(false); });
+      req.on('error', () => finish(false));
+      req.end();
+    } catch (e) { finish(false); }
+  });
+}
+
 async function probeCfIps(force) {
   const now = Date.now();
-  if (!force && _cfBestIp && now - _cfBestIpAt < CF_IP_TTL) return _cfBestIp;
+  if (!force && _cfBestIp && now - _cfBestIpAt < cfIpTtl()) return _cfBestIp;
   if (_cfIpInflight) {
     if (!force) return _cfIpInflight;
     try { await _cfIpInflight; } catch (e) { /* ignore */ }
@@ -170,9 +202,21 @@ async function probeCfIps(force) {
       const results = await Promise.all(CF_IP_POOL.map(async (ip) => ({ ip: ip, t: await tcpProbe(ip, 443, CF_IP_PROBE_TIMEOUT) })));
       const ok = results.filter((r) => isFinite(r.t)).sort((a, b) => a.t - b.t);
       if (ok.length) {
-        _cfBestIp = ok[0].ip;
+        // TCP 握手快不代表 TLS/HTTP 快：对前 5 名用真实 HTTPS TTFB 复测，选最快
+        let chosen = ok[0];
+        const host = CF_HOSTS[0];
+        if (host) {
+          const top = ok.slice(0, 5);
+          const ttfb = await Promise.all(top.map(async (r) => ({
+            ip: r.ip, t: await httpsTtfbProbe(host, r.ip, '/abc.json?_t=' + Date.now(), 3000),
+          })));
+          const best = ttfb.filter((x) => isFinite(x.t)).sort((a, b) => a.t - b.t)[0];
+          if (best) chosen = { ip: best.ip, t: best.t };
+          else chosen = ok[0]; // TTFB 全失败则回退到纯 TCP 最优
+        }
+        _cfBestIp = chosen.ip;
         _cfBestIpAt = Date.now();
-        console.log('[cf-ip] 优选 IP ' + _cfBestIp + '（' + ok[0].t + 'ms，候选 ' + ok.length + ' 个可达）');
+        console.log('[cf-ip] 优选 IP ' + chosen.ip + '（' + Math.round(chosen.t) + 'ms' + (isPeakHour() ? '，高峰' : '') + '，候选 ' + ok.length + ' 个可达）');
       }
     } catch (e) { /* 保留旧值 */ }
     return _cfBestIp;
@@ -1103,4 +1147,8 @@ app.listen(PORT, HOST, () => {
   // 后台预热中转测速与 CF 优选 IP（不阻塞启动），让数据/播放/下载走最快线路
   setTimeout(() => { rankedRelayBases().catch(() => {}); }, 3000);
   setTimeout(() => { probeCfIps().catch(() => {}); }, 3500);
+  // 定期复查：由 cfIpTtl 控制（高峰 3 分钟、平时 10 分钟），到点才真正全量重测
+  setInterval(() => {
+    probeCfIps(false).catch(() => {});
+  }, 60 * 1000);
 });
