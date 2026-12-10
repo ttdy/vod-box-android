@@ -303,8 +303,9 @@
         const w = wrap.clientWidth || video.clientWidth || 360;
         const sec = Math.max(0, Math.min(dur, g.base + dur * dx / w));
         if (isFinite(sec)) {
-          try { video.currentTime = sec; } catch (err) {}
-          flash(tip, fmtTime(sec) + ' / ' + fmtTime(dur));
+          // 拖动中只预览目标时间，松手才真正跳转，避免一次拖动触发几十次 seek 请求
+          g.seekTarget = sec;
+          flash(tip, '跳到 ' + fmtTime(sec) + ' / ' + fmtTime(dur));
         }
       } else if (g.mode === 'adjust') {
         if (e.cancelable) e.preventDefault();
@@ -325,9 +326,14 @@
     const end = (allowTap) => {
       const wasSpeed = g && g.mode === 'speed';
       const isTap = allowTap && g && !g.mode && !wasSpeed;
+      const seekTarget = g && g.mode === 'seek' ? g.seekTarget : null;
       stopSpeed();
       if (!g) return;
       g = null;
+      // 松手后才真正跳转，整段拖动只产生 1 次 seek
+      if (seekTarget != null && isFinite(seekTarget)) {
+        try { video.currentTime = seekTarget; } catch (err) {}
+      }
       // 轻点画面（非滑动、非长按加速）：倍速按钮与原生进度条同时出现
       if (isTap) { showRateUi(); wakeControls(); }
       if (hideTimer) clearTimeout(hideTimer);
@@ -822,7 +828,16 @@
     $('#playerTip').textContent = '加载播放地址…';
     if (type === 'hls') {
       if (window.Hls && Hls.isSupported()) {
-        hls = new Hls({ enableWorker: true, maxBufferLength: 60 });
+        hls = new Hls({
+          enableWorker: true,
+          maxBufferLength: 30,
+          maxMaxBufferLength: 60,
+          backBufferLength: 90,
+          fragLoadingMaxRetry: 6,
+          fragLoadingRetryDelay: 500,
+          manifestLoadingMaxRetry: 4,
+          levelLoadingMaxRetry: 4,
+        });
         hls.loadSource(streamUrl);
         hls.attachMedia(video);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
