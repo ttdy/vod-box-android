@@ -118,10 +118,14 @@
     if (rateHideTimer) { clearTimeout(rateHideTimer); rateHideTimer = null; }
     if (rateMenu) rateMenu.hidden = true;
     if (rateBtn) rateBtn.classList.remove('show');
+    const fb = document.getElementById('fsBtn');
+    if (fb) fb.classList.remove('show');
   }
   function showRateUi() {
     if (!rateBtn) return;
     rateBtn.classList.add('show');
+    const fb = document.getElementById('fsBtn');
+    if (fb) fb.classList.add('show');
     if (rateHideTimer) clearTimeout(rateHideTimer);
     rateHideTimer = setTimeout(hideRateUi, 4000);
   }
@@ -195,9 +199,8 @@
   window.__vbToggleFs = toggleFs;
   window.__vbExitFs = exitFs;
   if (fsBtn) {
+    // 全屏按钮与倍速按钮一起，由点击画面控制显隐（不再播放时常驻）
     fsBtn.addEventListener('click', toggleFs);
-    video.addEventListener('play', () => fsBtn.classList.add('show'));
-    video.addEventListener('pause', () => fsBtn.classList.remove('show'));
   }
 
   // ---------- 播放手势：左右滑动快进/快退；全屏下左半屏调亮度、右半屏调音量 ----------
