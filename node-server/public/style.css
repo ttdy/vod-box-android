@@ -213,7 +213,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 }
 .fs-btn.show { display: block; }
 .rate-btn {
-  position: absolute; left: 10px; bottom: 56px; z-index: 9;
+  position: absolute; right: 10px; top: 56px; z-index: 9;
   padding: 7px 14px; border: 0; border-radius: 6px; color: #fff;
   background: rgba(0, 0, 0, .55); font-size: 13px; line-height: 1;
   -webkit-tap-highlight-color: transparent;
@@ -221,7 +221,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 }
 .rate-btn.show { opacity: 1; visibility: visible; }
 .rate-menu {
-  position: absolute; left: 10px; bottom: 96px; z-index: 10;
+  position: absolute; right: 10px; top: 92px; z-index: 10;
   display: flex; flex-direction: row; gap: 2px; max-width: calc(100% - 20px);
   padding: 4px; border-radius: 8px; background: rgba(0, 0, 0, .82);
 }
