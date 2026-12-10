@@ -844,10 +844,15 @@
           $('#playerTip').classList.add('hide');
           video.play().catch(() => {});
         });
+        let netRetry = 0;
         hls.on(Hls.Events.ERROR, (e, data) => {
           if (data.fatal) {
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-              setTimeout(() => { if (hls) hls.startLoad(); }, 3000);
+              // 致命网络错误快速重试，退避 300ms 起、最多 8 次，避免固定等 3 秒造成拖动卡顿
+              const delay = Math.min(300 * Math.pow(2, netRetry), 3000);
+              netRetry++;
+              if (netRetry <= 8) setTimeout(() => { if (hls) hls.startLoad(); }, delay);
+              else if (hls) { destroyHls(); $('#playerTip').textContent = '网络不稳定，请重试'; }
             } else if (hls) { destroyHls(); $('#playerTip').textContent = '播放出错，请重试'; }
           }
         });

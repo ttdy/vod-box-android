@@ -446,6 +446,42 @@ const DIRECT_TIMEOUT = 5000;
 // 上游媒体流空闲看门狗：响应建立后长时间无数据（或客户端长时间不消费导致背压）即断开，
 // 避免卡死的连接占满按 host 的 keep-alive 连接池，导致整个采集源无法播放
 const MEDIA_IDLE_TIMEOUT = 30000;
+// 直连首字节超时：分片请求若 2.5 秒内拿不到响应头就快速切中转，不再死等 5 秒（拖动卡顿主因）
+const MEDIA_FIRST_BYTE_TIMEOUT = 2500;
+// 媒体分片短缓存：拖动/回看会重复请求相同分片，命中内存即可秒出，也避免重复回源
+const MEDIA_CACHE_TTL = 60 * 1000;
+const MEDIA_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const MEDIA_CACHE_MAX_ITEM = 8 * 1024 * 1024;
+const _mediaCache = new Map();
+let _mediaCacheBytes = 0;
+function mediaCacheGet(key) {
+  const e = _mediaCache.get(key);
+  if (!e) return null;
+  if (Date.now() - e.at > MEDIA_CACHE_TTL) {
+    _mediaCache.delete(key); _mediaCacheBytes -= e.buf.length; return null;
+  }
+  // 命中后刷新 LRU 顺序
+  _mediaCache.delete(key); _mediaCache.set(key, e);
+  return e;
+}
+function mediaCachePut(key, buf, type) {
+  if (!buf || !buf.length || buf.length > MEDIA_CACHE_MAX_ITEM) return;
+  if (_mediaCache.has(key)) return;
+  _mediaCache.set(key, { buf, type, at: Date.now() });
+  _mediaCacheBytes += buf.length;
+  while (_mediaCacheBytes > MEDIA_CACHE_MAX_BYTES && _mediaCache.size) {
+    const k = _mediaCache.keys().next().value;
+    const e = _mediaCache.get(k); _mediaCache.delete(k); _mediaCacheBytes -= e.buf.length;
+  }
+}
+function serveCachedMedia(res, entry) {
+  res.statusCode = 200;
+  res.setHeader('Content-Type', entry.type || 'application/octet-stream');
+  res.setHeader('Content-Length', entry.buf.length);
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('X-VB-Cache', 'hit');
+  try { res.end(entry.buf); } catch (e) {}
+}
 // 直连失败冷却：某源连续多次直连失败后才短暂走中转。
 // 避免单次瞬时失败（如拖动进度条时的中断、采集站偶发抖动）就把整源拉黑；任一次直连成功即清零计数
 const DIRECT_FAIL_COOLDOWN = 90 * 1000;
@@ -812,6 +848,12 @@ async function resolvePlayUrl(rawUrl, refererHost) {
 // ---------- 流媒体代理 ----------
 // 直连失败时经 CF 中转重试（移动网络下媒体域名可能被运营商阻断）
 function relayMedia(res, url, referer, extra) {
+  const range = extra && extra.Range;
+  const cacheKey = url;
+  if (!range) {
+    const hit = mediaCacheGet(cacheKey);
+    if (hit) { serveCachedMedia(res, hit); return; }
+  }
   const cands = relayUrlsFor(url, referer);
   const tryAt = (i) => {
     if (i >= cands.length) { try { res.status(502).send('relay stream error'); } catch (e) {} return; }
@@ -819,33 +861,55 @@ function relayMedia(res, url, referer, extra) {
     const ru = new URL(r.url);
     const mod = ru.protocol === 'https:' ? https : http;
     const headers = { 'User-Agent': UA, 'Accept': '*/*' };
-    if (extra && extra.Range) headers['Range'] = extra.Range;
+    if (range) headers['Range'] = range;
     let settled = false;
+    let respType = 'application/octet-stream';
+    let fbTimer = setTimeout(() => {
+      fbTimer = null;
+      if (settled) return;
+      try { req.destroy(new Error('relay first byte timeout')); } catch (e) {}
+      tryAt(i + 1);
+    }, MEDIA_FIRST_BYTE_TIMEOUT + 1500);
     const req = mod.request(ru, { headers, method: 'GET', agent: ru.protocol === 'https:' ? agent : undefined }, (pRes) => {
+      if (fbTimer) { clearTimeout(fbTimer); fbTimer = null; }
       if ((pRes.statusCode || 0) >= 400) { settled = true; pRes.resume(); tryAt(i + 1); return; }
       settled = true;
       markRelayOk(r.url);
       res.statusCode = pRes.statusCode || 200;
+      if (pRes.headers['content-type']) respType = pRes.headers['content-type'];
       for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
         if (pRes.headers[h]) res.setHeader(h, pRes.headers[h]);
       }
       res.setHeader('Access-Control-Allow-Origin', '*');
+      const wantCache = !range && pRes.statusCode === 200;
+      const acc = wantCache ? [] : null;
+      let accLen = 0;
       let finished = false;
       let idle = null;
       const stopIdle = () => { if (idle) { clearTimeout(idle); idle = null; } };
       const onIdle = () => { stopIdle(); try { pRes.destroy(); } catch (e) {} try { res.destroy(); } catch (e) {} };
       const armIdle = () => { if (idle) idle.refresh(); else idle = setTimeout(onIdle, MEDIA_IDLE_TIMEOUT); };
       res.on('finish', () => { finished = true; stopIdle(); });
-      // 客户端中断（拖动进度条/切集）时释放上游连接，避免耗尽 keep-alive 连接池
       res.on('close', () => { stopIdle(); if (!finished) { try { pRes.destroy(); } catch (e) {} try { req.destroy(); } catch (e) {} } });
       armIdle();
-      pRes.on('data', (chunk) => { armIdle(); if (!res.write(chunk)) pRes.pause(); });
+      pRes.on('data', (chunk) => {
+        armIdle();
+        if (acc) {
+          if (accLen + chunk.length <= MEDIA_CACHE_MAX_ITEM) { acc.push(chunk); accLen += chunk.length; }
+          else { acc.length = 0; accLen = -1; }
+        }
+        if (!res.write(chunk)) pRes.pause();
+      });
       res.on('drain', () => { try { pRes.resume(); } catch (e) {} });
-      pRes.on('end', () => { stopIdle(); try { res.end(); } catch (e) {} });
+      pRes.on('end', () => {
+        stopIdle();
+        if (acc && accLen > 0) { try { mediaCachePut(cacheKey, Buffer.concat(acc), respType); } catch (e) {} }
+        try { res.end(); } catch (e) {}
+      });
       pRes.on('error', () => { stopIdle(); try { res.destroy(); } catch (e) {} });
     });
     req.setTimeout(45000, () => req.destroy(new Error('timeout')));
-    req.on('error', () => { if (!settled) { settled = true; tryAt(i + 1); } });
+    req.on('error', () => { if (fbTimer) { clearTimeout(fbTimer); fbTimer = null; } if (!settled) { settled = true; tryAt(i + 1); } });
     req.end();
   };
   tryAt(0);
@@ -854,6 +918,13 @@ function relayMedia(res, url, referer, extra) {
 function proxyMedia(res, url, referer, extra) {
   const u = new URL(url);
   const key = u.host;
+  const range = extra && extra.Range;
+  const cacheKey = url;
+  // 无 Range 的整段分片才缓存（Range 部分内容不缓存，避免拼错位）
+  if (!range) {
+    const hit = mediaCacheGet(cacheKey);
+    if (hit) { serveCachedMedia(res, hit); return; }
+  }
   if (directBlocked(key)) { relayMedia(res, url, referer, extra); return; }
   const mod = u.protocol === 'https:' ? https : http;
   const headers = {
@@ -862,9 +933,10 @@ function proxyMedia(res, url, referer, extra) {
     'Accept-Encoding': 'identity',
   };
   if (referer) headers['Referer'] = referer;
-  if (extra && extra.Range) headers['Range'] = extra.Range;
+  if (range) headers['Range'] = range;
   let settled = false;
   let clientGone = false;
+  let respType = 'application/octet-stream';
   const fallback = () => {
     if (settled) return;
     settled = true;
@@ -875,17 +947,20 @@ function proxyMedia(res, url, referer, extra) {
     relayMedia(res, url, referer, extra);
   };
   const req = mod.request(u, { headers, method: 'GET', agent: u.protocol === 'https:' ? agent : undefined }, (pRes) => {
+    if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
     if ((pRes.statusCode || 0) >= 400) { pRes.resume(); fallback(); return; }
     settled = true;
     markDirectOk(key);
-    // 响应建立后关闭 5s 连接超时，改由空闲看门狗管理：上游长时间无数据或客户端长时间不消费即断开，
-    // 避免卡死连接占满该 host 的连接池（maxSockets=64 按 host 限制）
     res.statusCode = pRes.statusCode || 200;
+    if (pRes.headers['content-type']) respType = pRes.headers['content-type'];
     for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
       if (pRes.headers[h]) res.setHeader(h, pRes.headers[h]);
     }
     res.setHeader('Access-Control-Allow-Origin', '*');
     if (pRes.statusCode === 304) { res.end(); return; }
+    const wantCache = !range && pRes.statusCode === 200;
+    const acc = wantCache ? [] : null;
+    let accLen = 0;
     let finished = false;
     let idle = null;
     const stopIdle = () => { if (idle) { clearTimeout(idle); idle = null; } };
@@ -895,13 +970,31 @@ function proxyMedia(res, url, referer, extra) {
     // 客户端中断（拖动进度条/切集）时释放上游连接，避免耗尽 keep-alive 连接池；并标记以免误判为直连故障
     res.on('close', () => { stopIdle(); if (!finished) { clientGone = true; try { pRes.destroy(); } catch (e) {} try { req.destroy(); } catch (e) {} } });
     armIdle();
-    pRes.on('data', (chunk) => { armIdle(); if (!res.write(chunk)) pRes.pause(); });
+    pRes.on('data', (chunk) => {
+      armIdle();
+      if (acc) {
+        if (accLen + chunk.length <= MEDIA_CACHE_MAX_ITEM) { acc.push(chunk); accLen += chunk.length; }
+        else { acc.length = 0; accLen = -1; }  // 超限放弃缓存
+      }
+      if (!res.write(chunk)) pRes.pause();
+    });
     res.on('drain', () => { try { pRes.resume(); } catch (e) {} });
-    pRes.on('end', () => { stopIdle(); try { res.end(); } catch (e) {} });
+    pRes.on('end', () => {
+      stopIdle();
+      if (acc && accLen > 0) { try { mediaCachePut(cacheKey, Buffer.concat(acc), respType); } catch (e) {} }
+      try { res.end(); } catch (e) {}
+    });
     pRes.on('error', () => { stopIdle(); try { res.destroy(); } catch (e) {} });
   });
-  req.setTimeout(DIRECT_TIMEOUT, () => req.destroy(new Error('direct timeout')));
-  req.on('error', fallback);
+  // 首字节看门狗：迟迟拿不到响应头就快速切中转，避免拖动时死等 5 秒
+  let firstByteTimer = setTimeout(() => {
+    firstByteTimer = null;
+    if (settled) return;
+    try { req.destroy(new Error('first byte timeout')); } catch (e) {}
+    fallback();
+  }, MEDIA_FIRST_BYTE_TIMEOUT);
+  req.setTimeout(DIRECT_TIMEOUT, () => { if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; } req.destroy(new Error('direct timeout')); });
+  req.on('error', () => { if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; } fallback(); });
   req.end();
 }
 
