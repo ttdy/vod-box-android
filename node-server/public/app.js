@@ -23,11 +23,16 @@
 
   const PRO_MODE = /^\/aaa(\/|$)/.test(location.pathname);
   const MODE_SUFFIX = PRO_MODE ? '_pro' : '';          // 普通区/高级区数据分开
-  // 屏蔽的分类名（源站动态返回的敏感分类不进分类栏），按名称模糊命中
-  const BLOCKED_CAT_PATTERNS = [/(伦理|色情|成人|无码|有码|乱伦|猎奇|偷拍|裸|性爱|情色|福利|里番)/];
-  function isBlockedCat(name) {
-    if (!name) return false;
-    return BLOCKED_CAT_PATTERNS.some((re) => re.test(String(name)));
+  // 按源屏蔽分类：源配置里的 blockCats 数组（分类名或 id），命中的分类不在分类栏显示
+  function currentBlockCats() {
+    const s = state.sources && state.sources.find((x) => x.key === state.src);
+    return (s && s.blockCats) || [];
+  }
+  function isBlockedCat(name, id) {
+    const list = currentBlockCats();
+    if (!list.length) return false;
+    const n = String(name || ''), i = String(id || '');
+    return list.some((x) => x === n || x === i);
   }
   const SRC_KEY = 'vb_src' + MODE_SUFFIX;
   state.src = localStorage.getItem(SRC_KEY) || '';
@@ -481,7 +486,7 @@
     const s = state.sources.find((x) => x.key === state.src);
     let cats = (s && s.cats) || [];
     const map = new Map();
-    cats.forEach((c) => map.set(String(c.id), c.name));
+    cats.forEach((c) => { if (!isBlockedCat(c.name, c.id)) map.set(String(c.id), c.name); });
     state.cats = Array.from(map.entries()).map(([id, name]) => ({ id, name }));
     renderCats();
   }
@@ -505,7 +510,7 @@
     const map = new Map(state.cats.map((c) => [String(c.id), c.name]));
     let changed = false;
     list.forEach((v) => {
-      if (v.type_id && v.type_name && !isBlockedCat(v.type_name) && !map.has(String(v.type_id))) {
+      if (v.type_id && v.type_name && !isBlockedCat(v.type_name, v.type_id) && !map.has(String(v.type_id))) {
         map.set(String(v.type_id), v.type_name);
         changed = true;
       }

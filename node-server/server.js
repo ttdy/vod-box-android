@@ -1047,7 +1047,7 @@ app.get('/api/procheck', (req, res) => {
 app.get('/api/sources', (req, res) => {
   if (!proAuthed(req.query)) { res.status(403).json({ error: 'forbidden' }); return; }
   const SRC = req.query.mode === 'pro' ? SOURCES_PRO : SOURCES;
-  res.json(Object.entries(SRC).map(([key, v]) => ({ key, name: v.name, format: v.format, cats: v.cats || [] })));
+  res.json(Object.entries(SRC).map(([key, v]) => ({ key, name: v.name, format: v.format, cats: v.cats || [], blockCats: v.blockCats || [] })));
 });
 
 app.get('/api/list', async (req, res) => {
