@@ -863,8 +863,9 @@
           maxBufferLength: 30,
           maxMaxBufferLength: 60,
           backBufferLength: 90,
-          fragLoadingMaxRetry: 6,
+          fragLoadingMaxRetry: 3,
           fragLoadingRetryDelay: 500,
+          fragLoadingMaxRetryDelay: 2000,
           manifestLoadingMaxRetry: 4,
           levelLoadingMaxRetry: 4,
         });

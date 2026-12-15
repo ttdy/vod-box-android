@@ -446,8 +446,13 @@ const DIRECT_TIMEOUT = 5000;
 // 上游媒体流空闲看门狗：响应建立后长时间无数据（或客户端长时间不消费导致背压）即断开，
 // 避免卡死的连接占满按 host 的 keep-alive 连接池，导致整个采集源无法播放
 const MEDIA_IDLE_TIMEOUT = 30000;
-// 直连首字节超时：分片请求若 1.2 秒内拿不到响应头就交给对冲竞速决定是否换中转（拖动卡顿主因）
-const MEDIA_FIRST_BYTE_TIMEOUT = 1200;
+// 直连首字节超时：对冲竞速下它只决定「最坏何时放弃直连」，中转已在 600ms 并行，
+// 因此放宽到 4 秒，避免把 2~3 秒才响应的直连误杀（中转回源本身要 3~4 秒）
+const MEDIA_FIRST_BYTE_TIMEOUT = 4000;
+// 中转首字节超时独立设置：CF 中转回源实测 3~4 秒，必须给足，不能跟随直连超时
+const RELAY_FIRST_BYTE_TIMEOUT = 7000;
+// 中转候选总预算：多个候选依次超时会让客户端长时间拿不到响应，超过预算直接失败
+const RELAY_TOTAL_BUDGET = 10000;
 // 媒体分片短缓存：拖动/回看会重复请求相同分片，命中内存即可秒出，也避免重复回源
 const MEDIA_CACHE_TTL = 60 * 1000;
 const MEDIA_CACHE_MAX_BYTES = 24 * 1024 * 1024;
@@ -963,6 +968,7 @@ function proxyMedia(res, url, referer, extra) {
   let relayIdx = 0;
   let relayPending = false;
   let hedgeTimer = null;
+  const relayDeadline = Date.now() + RELAY_TOTAL_BUDGET;  // 中转总预算从请求开始计时
 
   const stopHedge = () => { if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; } };
   const abortAll = () => {
@@ -989,12 +995,13 @@ function proxyMedia(res, url, referer, extra) {
 
   const startRelay = () => {
     if (winner || done || relayPending) return;
-    if (relayIdx >= cands.length) { failAll(); return; }
+    if (relayIdx >= cands.length || Date.now() >= relayDeadline) { failAll(); return; }
     relayPending = true;
     const cand = cands[relayIdx++];
     const hdr = { 'User-Agent': UA, 'Accept': '*/*' };
     if (range) hdr['Range'] = range;
-    relayLeg = openMediaLeg(cand.url, hdr, MEDIA_FIRST_BYTE_TIMEOUT + 1500, (pRes, req) => {
+    const budget = Math.max(2000, Math.min(RELAY_FIRST_BYTE_TIMEOUT, relayDeadline - Date.now()));
+    relayLeg = openMediaLeg(cand.url, hdr, budget, (pRes, req) => {
       relayPending = false;
       win(2, pRes, req, cand.url);
     }, () => {
