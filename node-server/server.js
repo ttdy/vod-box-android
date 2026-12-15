@@ -450,8 +450,8 @@ const MEDIA_IDLE_TIMEOUT = 30000;
 const MEDIA_FIRST_BYTE_TIMEOUT = 2500;
 // 媒体分片短缓存：拖动/回看会重复请求相同分片，命中内存即可秒出，也避免重复回源
 const MEDIA_CACHE_TTL = 60 * 1000;
-const MEDIA_CACHE_MAX_BYTES = 64 * 1024 * 1024;
-const MEDIA_CACHE_MAX_ITEM = 8 * 1024 * 1024;
+const MEDIA_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const MEDIA_CACHE_MAX_ITEM = 4 * 1024 * 1024;
 const _mediaCache = new Map();
 let _mediaCacheBytes = 0;
 function mediaCacheGet(key) {
@@ -890,6 +890,7 @@ function relayMedia(res, url, referer, extra) {
       const onIdle = () => { stopIdle(); try { pRes.destroy(); } catch (e) {} try { res.destroy(); } catch (e) {} };
       const armIdle = () => { if (idle) idle.refresh(); else idle = setTimeout(onIdle, MEDIA_IDLE_TIMEOUT); };
       res.on('finish', () => { finished = true; stopIdle(); });
+      res.on('error', () => { stopIdle(); if (!finished) { try { pRes.destroy(); } catch (e) {} try { req.destroy(); } catch (e) {} } });
       res.on('close', () => { stopIdle(); if (!finished) { try { pRes.destroy(); } catch (e) {} try { req.destroy(); } catch (e) {} } });
       armIdle();
       pRes.on('data', (chunk) => {
@@ -967,6 +968,8 @@ function proxyMedia(res, url, referer, extra) {
     const onIdle = () => { stopIdle(); try { pRes.destroy(); } catch (e) {} try { res.destroy(); } catch (e) {} };
     const armIdle = () => { if (idle) idle.refresh(); else idle = setTimeout(onIdle, MEDIA_IDLE_TIMEOUT); };
     res.on('finish', () => { finished = true; stopIdle(); });
+    // res 出错（客户端断开后仍在写）必须有监听，否则未捕获异常会直接结束 Node 进程导致 App 闪退
+    res.on('error', () => { stopIdle(); if (!finished) { clientGone = true; try { pRes.destroy(); } catch (e) {} try { req.destroy(); } catch (e) {} } });
     // 客户端中断（拖动进度条/切集）时释放上游连接，避免耗尽 keep-alive 连接池；并标记以免误判为直连故障
     res.on('close', () => { stopIdle(); if (!finished) { clientGone = true; try { pRes.destroy(); } catch (e) {} try { req.destroy(); } catch (e) {} } });
     armIdle();
@@ -1228,6 +1231,15 @@ app.use((req, res, next) => {
     return;
   }
   next();
+});
+
+// 播放过程中客户端断开、上游抖动都可能抛异常；一旦未捕获，nodejs-mobile 会让进程退出表现为闪退。
+// 这里兜底吞掉并记录，保证服务不因单次异常整体挂掉。
+process.on('uncaughtException', (e) => {
+  try { console.error('uncaughtException:', (e && e.stack) || e); } catch (_) {}
+});
+process.on('unhandledRejection', (e) => {
+  try { console.error('unhandledRejection:', (e && e.stack) || e); } catch (_) {}
 });
 
 // 启动即拉取远程接口配置并每 60 秒刷新（配置了 remoteConfigUrl 才生效）
