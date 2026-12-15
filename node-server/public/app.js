@@ -98,6 +98,20 @@
 
   const video = $('#video');
 
+  // 快进：直播流按 seekable 范围夹取，点播按总时长夹取，避免越界
+  function skipBy(sec) {
+    if (!video || !isFinite(sec) || sec <= 0) return;
+    const dur = video.duration;
+    let target = video.currentTime + sec;
+    if (isFinite(dur) && dur > 0) {
+      target = Math.min(target, Math.max(0, dur - 0.25));
+    } else if (video.seekable && video.seekable.length) {
+      const end = video.seekable.end(video.seekable.length - 1);
+      if (isFinite(end) && end > 0) target = Math.min(target, Math.max(0, end - 0.25));
+    }
+    try { video.currentTime = Math.max(0, target); } catch (e) {}
+  }
+
   // ---------- 常驻倍速：0.5 / 1 / 2 / 3（长按加速结束后回到这里选的倍速）----------
   const RATE_KEY = 'vb_rate' + MODE_SUFFIX;
   const RATE_VALUES = [0.5, 1, 2, 3];
@@ -731,7 +745,9 @@
           `<button class="src-btn ${i === state.actFrom ? 'on' : ''}" data-from="${i}">${escapeHtml(p.from)}</button>`).join('')
       : '';
     const favBtnHtml = `<button id="favEpBtn" class="fav-btn ${faved ? 'on' : ''}">${faved ? '★ 已收藏' : '☆ 收藏'}</button>`;
-    let html = `<div class="ep-srcs">${srcBtns}${favBtnHtml}</div>`;
+    const skipHtml = `<button type="button" class="src-btn skip-btn" data-skip="15">+15秒</button>` +
+      `<button type="button" class="src-btn skip-btn" data-skip="30">+30秒</button>`;
+    let html = `<div class="ep-srcs">${srcBtns}${skipHtml}${favBtnHtml}</div>`;
     const eps = state.plays[state.actFrom].eps;
     html += `<h3>共 ${eps.length} 集</h3><div class="ep-list">` +
       eps.map((e, i) =>
@@ -747,6 +763,9 @@
     });
     const favEpBtn = box.querySelector('#favEpBtn');
     if (favEpBtn) favEpBtn.addEventListener('click', toggleCurrentFavorite);
+    box.querySelectorAll('.ep-srcs .skip-btn').forEach((b) => {
+      b.addEventListener('click', () => skipBy(+b.dataset.skip));
+    });
     box.querySelectorAll('.ep-list button').forEach((b) => {
       b.addEventListener('click', () => playEpisode(state.actFrom, +b.dataset.ep, 0, false));
     });
