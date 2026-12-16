@@ -21,6 +21,9 @@
 
   const $ = (s) => document.querySelector(s);
 
+  // 远程配置轮询状态：内置源先显示，远程就绪后再按需替换
+  let cfgReady = false, cfgVersion = 0, cfgTries = 0, cfgPollTimer = null, cfgPendingReload = false;
+
   const PRO_MODE = /^\/aaa(\/|$)/.test(location.pathname);
   const MODE_SUFFIX = PRO_MODE ? '_pro' : '';          // 普通区/高级区数据分开
   // 按源屏蔽分类：源配置里的 blockCats 数组（分类名或 id），命中的分类不在分类栏显示
@@ -474,12 +477,12 @@
   }
 
   // ---------- 首页 ----------
-  async function loadSources() {
-    try {
-      state.sources = await apiFetch('/api/sources' + API_Q0);
-    } catch (e) {
-      state.sources = [];
-    }
+  // 源列表采用「内置先出、远程后到再替换」：首屏不等远程，远程就绪且源集合有变化时才刷新
+  function sourcesSig(list) {
+    return (list || []).map((s) => s.key + '|' + s.name + '|' + s.format).join(';');
+  }
+
+  function renderSourceSelect() {
     const sel = $('#srcSel');
     sel.innerHTML = state.sources.map((s) => `<option value="${s.key}">${s.name}</option>`).join('');
     if (state.sources.length && !state.sources.find((x) => x.key === state.src)) {
@@ -487,13 +490,69 @@
       localStorage.setItem(SRC_KEY, state.src);
     }
     sel.value = state.src;
-    sel.addEventListener('change', () => {
-      state.src = sel.value;
-      localStorage.setItem(SRC_KEY, state.src);
-      state.cat = ''; state.kw = ''; $('#kw').value = '';
-      loadCats();
-      resetAndLoad();
-    });
+  }
+
+  async function loadSources() {
+    // 先记配置状态再取源列表：保证 cfgVersion 不高于实际列表版本，远程恰好在此刻就绪也能被轮询补上
+    try {
+      const cfg = await apiFetch('/api/config');
+      cfgVersion = cfg.version || 0;
+      cfgReady = !!cfg.ready;
+    } catch (e) {}
+    try {
+      state.sources = await apiFetch('/api/sources' + API_Q0);
+    } catch (e) {
+      state.sources = [];
+    }
+    renderSourceSelect();
+    // 远程未就绪时轮询（未就绪 1.5 秒一次，最多约 30 秒；就绪后 60 秒一次感知后续变更）
+    pollRemoteConfig();
+  }
+
+  // 远程配置变更后：源集合真变了才重载首页，避免无谓闪烁
+  async function refreshSourcesFromRemote() {
+    const before = sourcesSig(state.sources);
+    let list;
+    try { list = await apiFetch('/api/sources' + API_Q0); } catch (e) { return; }
+    state.sources = list;
+    renderSourceSelect();
+    loadCats();
+    // 源集合真变了才刷新首页；正在加载中则记为待刷新，等当前请求结束后补一次
+    if (sourcesSig(list) !== before && (curView === null || curView === 'home')) {
+      if (state.mode === 'browse' && !state.loading) {
+        state.cat = ''; state.kw = ''; $('#kw').value = '';
+        resetAndLoad();
+      } else if (state.mode === 'browse') {
+        cfgPendingReload = true;
+      }
+    }
+  }
+
+  function pollRemoteConfig() {
+    if (cfgPollTimer) return;
+    const delay = cfgReady ? 60000 : 1500;
+    cfgPollTimer = setTimeout(async () => {
+      cfgPollTimer = null;
+      let cfg = null;
+      try { cfg = await apiFetch('/api/config'); } catch (e) {}
+      if (!cfg) {
+        if (cfgReady || ++cfgTries <= 20) pollRemoteConfig();
+        return;
+      }
+      if (!cfg.ready) {
+        if (!cfgReady) { if (++cfgTries <= 20) pollRemoteConfig(); }
+        else pollRemoteConfig();
+        return;
+      }
+      cfgTries = 0;
+      cfgReady = true;
+      // 版本变了就重拉源；refreshSourcesFromRemote 内部会比对签名，源集合没变不会重载列表
+      if ((cfg.version || 0) !== cfgVersion) {
+        cfgVersion = cfg.version || 0;
+        refreshSourcesFromRemote();
+      }
+      pollRemoteConfig();
+    }, delay);
   }
 
   function loadCats() {
@@ -557,6 +616,11 @@
     } finally {
       state.loading = false;
       renderMore();
+      // 远程源在首屏加载途中到达时，这里补一次刷新，避免一直停在内置源
+      if (cfgPendingReload && state.mode === 'browse') {
+        cfgPendingReload = false;
+        resetAndLoad();
+      }
     }
   }
 
@@ -1091,6 +1155,14 @@
   });
   // ---------- 启动 ----------
   async function init() {
+    const sel = $('#srcSel');
+    sel.addEventListener('change', () => {
+      state.src = sel.value;
+      localStorage.setItem(SRC_KEY, state.src);
+      state.cat = ''; state.kw = ''; $('#kw').value = '';
+      loadCats();
+      resetAndLoad();
+    });
     await loadSources();
     loadCats();
     renderMore();

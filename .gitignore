@@ -13,3 +13,6 @@ app/src/main/assets/nodejs-project/
 .idea/
 *.iml
 .DS_Store
+
+# 远程配置运行缓存
+node-server/cache/

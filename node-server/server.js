@@ -88,6 +88,7 @@ function readLocalConfig() {
 
 const _cfg = parseConfig(readLocalConfig());
 let SOURCES = Object.assign({}, DEFAULT_SOURCES, _cfg.sources);
+let CONFIG_VERSION = 0;   // 远程配置版本号：远程源集合变化时递增，前端据此决定是否刷新
 const REMOTE_CONFIG_URLS = _cfg.remoteConfigUrls;
 
 // 移动网络下运营商可能对采集站/媒体域名做 TLS 阻断，且部分域名后缀会被整体限制：
@@ -297,40 +298,85 @@ let _remoteReady = false;
 let _remoteInflight = null;
 const REMOTE_REFRESH_MS = 60 * 1000;             // 拉取失败后的重试间隔
 const REMOTE_REFRESH_OK_MS = 10 * 60 * 1000;     // 拉取成功后的刷新间隔
+// 远程配置磁盘缓存：升级后首次启动即使网络差，也先用上次成功的远程源，避免首屏落到内置源。
+// Android 下写 filesDir/vodbox-cache，升级重建 nodejs-project 时不会被清掉。
+const REMOTE_CACHE_DIR = process.env.VODBOX_CACHE_DIR
+  || (process.platform === 'android' ? path.join(__dirname, '..', 'vodbox-cache') : path.join(__dirname, 'cache'));
+const REMOTE_CACHE_FILE = path.join(REMOTE_CACHE_DIR, 'remote-config.json');
+
+// 源集合签名：用于判断远程配置是否真的改变了源，未变化就不通知前端刷新，避免列表闪烁
+function sourcesSignature(src) {
+  return Object.keys(src).sort().map((k) => k + '|' + ((src[k] && src[k].api) || '')).join(';');
+}
+
+// 应用远程配置：源集合整体替换本地；某集合为空时保留本地兜底
+function applyRemoteConfig(rem) {
+  if (Object.keys(rem.sources).length) {
+    if (sourcesSignature(rem.sources) !== sourcesSignature(SOURCES)) CONFIG_VERSION++;
+    SOURCES = rem.sources;
+  }
+  if (Object.keys(rem.sourcesPro).length) SOURCES_PRO = rem.sourcesPro;
+  if (rem.cfIpPool.length && JSON.stringify(rem.cfIpPool) !== JSON.stringify(CF_IP_POOL)) {
+    CF_IP_POOL = rem.cfIpPool;
+    _cfBestIp = null;
+    _cfBestIpAt = 0;
+    console.log(`[cf-ip] 远程优选池已更新(${CF_IP_POOL.length} 个)`);
+    probeCfIps(true).catch(() => {});
+  }
+}
+
+function loadRemoteCache() {
+  try {
+    const txt = fs.readFileSync(REMOTE_CACHE_FILE, 'utf8');
+    const rem = parseConfig(JSON.parse(txt));
+    if (!Object.keys(rem.sources).length) return false;
+    applyRemoteConfig(rem);
+    _remoteReady = true;
+    _remoteFetchedAt = Date.now();
+    console.log(`[config] 已用缓存远程配置启动(${Object.keys(rem.sources).length} 个源)`);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function saveRemoteCache(txt) {
+  try {
+    fs.mkdirSync(path.dirname(REMOTE_CACHE_FILE), { recursive: true });
+    fs.writeFileSync(REMOTE_CACHE_FILE, txt);
+  } catch (e) { /* 只读目录时忽略 */ }
+}
+
+function fetchRemoteConfigOnce(rcUrl) {
+  return fetchText(rcUrl, { timeout: 6000 }).then((txt) => {
+    const rem = parseConfig(JSON.parse(txt));
+    if (!Object.keys(rem.sources).length) throw new Error('empty sources');
+    return { rem, txt, url: rcUrl };
+  });
+}
 
 async function refreshFromRemote(force) {
   if (!REMOTE_CONFIG_URLS.length) return _remoteReady;
   const now = Date.now();
-  // 非强制：远程已就绪且未到刷新间隔则直接返回，避免每个请求都访问远程
-  if (!force && _remoteReady && now - _remoteFetchedAt < REMOTE_REFRESH_OK_MS) return true;
+  // 非强制：成功后在刷新间隔内、失败后在重试间隔内都直接返回，避免每个请求都阻塞拉取
+  const ttl = _remoteReady ? REMOTE_REFRESH_OK_MS : REMOTE_REFRESH_MS;
+  if (!force && _remoteFetchedAt && now - _remoteFetchedAt < ttl) return _remoteReady;
   // 有进行中的拉取则复用之，防止并发
   if (_remoteInflight) return _remoteInflight;
   _remoteInflight = (async () => {
-    for (const rcUrl of REMOTE_CONFIG_URLS) {
-      try {
-        const txt = await fetchText(rcUrl, { timeout: 8000 });
-        const rem = parseConfig(JSON.parse(txt));
-        // 远程配置为权威：远程提供的源集合整体替换本地；某集合为空时保留本地兜底
-        if (Object.keys(rem.sources).length) SOURCES = rem.sources;
-        if (Object.keys(rem.sourcesPro).length) SOURCES_PRO = rem.sourcesPro;
-        if (rem.cfIpPool.length && JSON.stringify(rem.cfIpPool) !== JSON.stringify(CF_IP_POOL)) {
-          CF_IP_POOL = rem.cfIpPool;
-          _cfBestIp = null;
-          _cfBestIpAt = 0;
-          console.log(`[cf-ip] 远程优选池已更新(${CF_IP_POOL.length} 个)`);
-          probeCfIps(true).catch(() => {});
-        }
-        _remoteFetchedAt = Date.now();
-        _remoteReady = true;
-        console.log(`[config] 远程接口配置已生效(${Object.keys(rem.sources).length} 个源): ${rcUrl}`);
-        return true;
-      } catch (e) {
-        console.error(`[config] 远程配置拉取失败(${rcUrl})，尝试备用: ${e.message}`);
-      }
+    // 多地址并行拉取，谁先返回有效配置用谁，避免逐个回退累加等待
+    const got = await firstNonNull(REMOTE_CONFIG_URLS.map(fetchRemoteConfigOnce));
+    if (!got) {
+      _remoteFetchedAt = Date.now();
+      console.error('[config] 全部远程配置地址均失败，沿用本地/缓存');
+      return false;
     }
+    applyRemoteConfig(got.rem);
+    saveRemoteCache(got.txt);
     _remoteFetchedAt = Date.now();
-    console.error('[config] 全部远程配置地址均失败，沿用本地');
-    return false;
+    _remoteReady = true;
+    console.log(`[config] 远程接口配置已生效(${Object.keys(got.rem.sources).length} 个源): ${got.url}`);
+    return true;
   })();
   try {
     return await _remoteInflight;
@@ -1065,13 +1111,22 @@ async function proxyPlaylist(res, url, referer, depth = 0) {
 const PRO_PWD = '666';
 function proAuthed(q) { return q.mode !== 'pro' || q.pwd === PRO_PWD; }
 
-// 网站打开时优先远程接口：配置了 remoteConfigUrl 时，首个 /api 请求会先等待远程拉取完成
-// （成功即远程源优先展示，失败/超时则沿用本地 config.json，不阻塞后续访问）
-app.use('/api', async (req, res, next) => {
-  if (!REMOTE_CONFIG_URLS.length) return next();
-  // 未就绪时最多等 3 秒：远程地址不可达时不能把首屏/启动探测卡死
-  try { await Promise.race([refreshFromRemote(false), new Promise((r) => setTimeout(r, 3000))]); } catch (e) {}
+// 远程配置在后台并行拉取，不阻塞任何 /api 请求：
+// 首屏立即用当前源（磁盘缓存或内置源）出数据，远程就绪后前端轮询 /api/config 感知并刷新替换
+app.use('/api', (req, res, next) => {
+  if (REMOTE_CONFIG_URLS.length) refreshFromRemote(false).catch(() => {});
   next();
+});
+
+// 远程配置状态：前端据此判断何时用远程数据刷新已显示的列表
+app.get('/api/config', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    ready: !!_remoteReady,
+    version: CONFIG_VERSION,
+    count: Object.keys(SOURCES).length,
+    urls: REMOTE_CONFIG_URLS.length,
+  });
 });
 
 app.get('/api/procheck', (req, res) => {
@@ -1082,6 +1137,9 @@ app.get('/api/procheck', (req, res) => {
 app.get('/api/sources', (req, res) => {
   if (!proAuthed(req.query)) { res.status(403).json({ error: 'forbidden' }); return; }
   const SRC = req.query.mode === 'pro' ? SOURCES_PRO : SOURCES;
+  res.set('Cache-Control', 'no-store');
+  res.set('X-Remote-Ready', _remoteReady ? '1' : '0');
+  res.set('X-Config-Version', String(CONFIG_VERSION));
   res.json(Object.entries(SRC).map(([key, v]) => ({ key, name: v.name, format: v.format, cats: v.cats || [], blockCats: v.blockCats || [] })));
 });
 
@@ -1274,7 +1332,8 @@ process.on('unhandledRejection', (e) => {
   try { console.error('unhandledRejection:', (e && e.stack) || e); } catch (_) {}
 });
 
-// 启动即拉取远程接口配置并每 60 秒刷新（配置了 remoteConfigUrl 才生效）
+// 启动先用上次成功的远程配置，再异步拉取最新（配置了 remoteConfigUrl 才生效）
+loadRemoteCache();
 startRemoteConfigRefresh();
 
 // nodejs-mobile (Android) 只允许本机访问，桌面版照常监听所有网卡
