@@ -818,7 +818,7 @@
         `<button class="${i === state.actEp ? 'on' : ''}" data-ep="${i}" title="${escapeHtml(e.name)}">${escapeHtml(e.name)}</button>`).join('') +
       `</div>`;
     box.innerHTML = html;
-    box.querySelectorAll('.ep-srcs .src-btn').forEach((b) => {
+    box.querySelectorAll('.ep-srcs .src-btn:not(.skip-btn)').forEach((b) => {
       b.addEventListener('click', () => {
         state.actFrom = +b.dataset.from;
         state.actEp = -1;
